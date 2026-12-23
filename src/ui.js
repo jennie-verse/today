@@ -100,6 +100,37 @@ export function actionToast(message, { actionLabel, onAction, duration = 8000 } 
   currentToast = { el, timer, onExpire: null };
 }
 
+// Keyboard behaviour shared by every sheet: focus moves into it, Tab stays inside,
+// Escape closes only the sheet on top, and focus returns where it was. Returns
+// the function to call when the sheet closes.
+const openSheets = [];
+export function holdFocus(sheet, onEscape, initial = sheet) {
+  const previous = document.activeElement;
+  const entry = {};
+  function onKey(e) {
+    if (openSheets.at(-1) !== entry || e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape") { e.preventDefault(); onEscape(); }
+    if (e.key !== "Tab") return;
+    const items = [...sheet.querySelectorAll('button, input, select, textarea, a[href], [tabindex="0"]')]
+      .filter((el) => !el.disabled && el.getClientRects().length);
+    if (!items.length) return;
+    const first = items[0], last = items.at(-1), current = document.activeElement;
+    if (!sheet.contains(current) || current === sheet) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
+    else if (e.shiftKey && current === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && current === last) { e.preventDefault(); first.focus(); }
+  }
+  openSheets.push(entry);
+  document.addEventListener("keydown", onKey);
+  if (initial === sheet) { sheet.tabIndex = -1; sheet.style.outline = "none"; }
+  initial.focus();
+  return () => {
+    document.removeEventListener("keydown", onKey);
+    const at = openSheets.indexOf(entry);
+    if (at >= 0) openSheets.splice(at, 1);
+    if (previous?.isConnected) previous.focus();
+  };
+}
+
 // Confirm dialog rendered as a small sheet-like modal. Returns a Promise<boolean>.
 export function confirmDialog({ title, message, confirmLabel = "Confirm", cancelLabel = "Cancel", danger = false }) {
   return new Promise((resolve) => {
@@ -146,30 +177,16 @@ export function confirmDialog({ title, message, confirmLabel = "Confirm", cancel
     overlay.appendChild(frame);
     document.body.appendChild(overlay);
 
-    const previousFocus = document.activeElement;
-    okBtn.focus();
+    const release = holdFocus(sheet, () => close(false), okBtn);
 
     function close(result) {
-      document.removeEventListener("keydown", onKey);
       if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-      if (previousFocus && previousFocus.focus) previousFocus.focus();
+      release();
       resolve(result);
-    }
-
-    function onKey(e) {
-      if (e.key === "Escape") { e.preventDefault(); close(false); }
-      if (e.key === "Tab") {
-        const focusables = [cancelBtn, okBtn];
-        const idx = focusables.indexOf(document.activeElement);
-        e.preventDefault();
-        const next = e.shiftKey ? (idx <= 0 ? focusables.length - 1 : idx - 1) : (idx === focusables.length - 1 ? 0 : idx + 1);
-        focusables[next].focus();
-      }
     }
 
     cancelBtn.addEventListener("click", () => close(false));
     okBtn.addEventListener("click", () => close(true));
     overlay.addEventListener("click", (e) => { if (e.target === overlay) close(false); });
-    document.addEventListener("keydown", onKey);
   });
 }

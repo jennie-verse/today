@@ -186,10 +186,13 @@ async function queueTaskChange(next, previous) {
 //      writes its last-known state to the day it was still open for, using
 //      `task.todayDate`/`journalDateFor` exactly as-is since the caller has
 //      not mutated the record. The caller deletes it locally right after.
+//      Returns the ids whose record is safely in the pending queue; the caller
+//      must keep any other Event/Note on the device.
 export async function recordRollover(tasks) {
-  if (!isJournalEnabled() || !tasks?.length) return;
+  const queued = new Set();
+  if (!isJournalEnabled() || !tasks?.length) return queued;
   const client = await getClient();
-  if (!client) return;
+  if (!client) return queued;
   const includeContent = isJournalContentEnabled();
   const includeSubtaskText = isSubtaskTextEnabled();
   for (const task of tasks) {
@@ -197,9 +200,11 @@ export async function recordRollover(tasks) {
     const day = journalDateFor(task);
     if (!day) continue;
     try {
-      await client.enqueue(taskToJournalRecord(task, { includeContent, includeSubtaskText }), { date: day });
-    } catch { /* best effort — the local task state is already correct */ }
+      const result = await client.enqueue(taskToJournalRecord(task, { includeContent, includeSubtaskText }), { date: day });
+      if (result?.queued) queued.add(task.id);
+    } catch { /* not queued — see the return value */ }
   }
+  return queued;
 }
 
 export function attachJournal() {

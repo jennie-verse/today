@@ -23,7 +23,7 @@ export function runTimelineSync(options = {}) {
 }
 async function run({ api: providedApi, ready = sync.isReady, config = sync.config, context = sync.getContextId } = {}) {
   if (!ready()) return { skipped: true };
-  const api = providedApi || await import('../../shared/v1/sync.js');
+  const api = providedApi || await import('../../shared/v2/sync.js');
   const cfg = config(), ctx = context();
   const snapshot = await readSnapshot();
   const meta = new Map(snapshot.timelineMeta.map(r => [r.key, r.value]));

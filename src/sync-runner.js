@@ -12,21 +12,15 @@
 
 import * as store from "./store.js";
 import * as sync from "./sync.js";
-import { onTimelineChange, saveEntry, readSnapshot, cleanEntry } from "./timeline-store.js";
+import { onTimelineChange, logFocusSession, collapseFocusDuplicates } from "./timeline-store.js";
 import { runTimelineSync } from "./timeline-sync.js";
-import { zoneNow, isoAt } from "./timeline-time.js";
 
 // 공용 모듈과 같은 4초 디바운스입니다. 항목을 연달아 고칠 때 요청이 쌓이지 않게 합니다.
 const PUSH_DEBOUNCE_MS = 4000;
-const EPOCH = "1970-01-01T00:00:00.000Z";
 
 let pushTimer = null;
 let inFlight = null;
 let listener = null;
-
-function stamp(item) {
-  return String(item && item.updatedAt ? item.updatedAt : EPOCH);
-}
 
 function notify(state, detail) {
   if (listener) {
@@ -43,9 +37,9 @@ export function onSyncState(fn) {
     — 나중에 켰을 때 그동안 지운 것이 되살아나지 않게 하기 위해서입니다. */
 export function attach() {
   onTimelineChange(origin => { if (origin === 'local') schedulePush(); });
-  store.setSyncTaskChangeHook((next, previous) => {
+  store.setSyncTaskChangeHook((next, previous, { deletedAt } = {}) => {
     if (next) sync.clearTaskTombstone(next.id);
-    else if (previous) sync.recordTaskDeletion(previous);
+    else if (previous) sync.recordTaskDeletion(previous, deletedAt);
     schedulePush();
   });
 }
@@ -53,36 +47,29 @@ export function attach() {
 export function schedulePush() {
   if (!sync.isReady()) return;
   clearTimeout(pushTimer);
-  pushTimer = setTimeout(() => { runSync().catch(() => {}); }, PUSH_DEBOUNCE_MS);
-}
-
-// Completes a matching Current activity entry (started via sendToFocus / the
-// ?start= handoff) instead of leaving it open and adding a duplicate; falls
-// back to a plain completed entry when no such entry is running.
-async function applyFocusEvent(event, zone) {
-  const title = String(event.title || "Focus session").slice(0, 140);
-  const startedAt = isoAt(Date.parse(event.startedAt), zone);
-  const endedAt = isoAt(Date.parse(event.at), zone);
-  const snapshot = await readSnapshot(["timelineEntries"]);
-  const running = snapshot.timelineEntries.map(cleanEntry).find((r) => r.isRunning && !r.deletedAt && r.title === title);
-  if (running) await saveEntry({ ...running, endedAt, isRunning: false }, { expectedRevision: running.revisionId });
-  else await saveEntry({ title, startedAt, endedAt, timeZone: zone, isRunning: false }, { allowFuture: true });
+  pushTimer = setTimeout(() => {
+    // A run that is already going may have read the list before this change.
+    if (inFlight) schedulePush();
+    else runSync().catch(() => {});
+  }, PUSH_DEBOUNCE_MS);
 }
 
 async function importFocusSessions() {
   let events;
   try { events = await sync.findUnimportedFocusEvents(); }
   catch { return 0; }
-  if (!events.length) return 0;
-  const zone = zoneNow();
   let imported = 0;
   for (const event of events) {
     try {
-      await applyFocusEvent(event, zone);
+      await logFocusSession({
+        eventId: event.id, title: event.title,
+        startedAt: Date.parse(event.startedAt), endedAt: Date.parse(event.at),
+      });
       sync.markFocusEventsImported([event.id]);
       imported += 1;
     } catch { /* left unmarked — retried on the next sync */ }
   }
+  await collapseFocusDuplicates();
   return imported;
 }
 
@@ -115,28 +102,9 @@ async function runSyncOnce() {
     const remote = await sync.pullData();
     let pulled = 0;
     if (remote) {
-      const localTasks = await store.getAllTasks();
-      const byId = new Map(localTasks.map((t) => [t.id, t]));
-      // 받은 것을 다시 Journal·동기화 큐로 되돌리지 않도록 훅을 잠시 끕니다.
-      await store.withoutTaskHook(async () => {
-        const deletedIds = (remote.taskTombstones || [])
-          .filter((item) => {
-            const current = byId.get(item.id);
-            return current && String(item.deletedAt) >= stamp(current);
-          })
-          .map((item) => item.id);
-        for (const id of deletedIds) {
-          await store.deleteTaskById(id);
-          byId.delete(id);
-        }
-        for (const task of remote.tasks) {
-          const current = byId.get(task.id);
-          if (!current || stamp(task) > stamp(current)) {
-            await store.putTask(task);
-            pulled += 1;
-          }
-        }
-      });
+      // 받은 것은 Journal·동기화 큐로 되돌리지 않습니다. 기록할 때마다 저장된 값과
+      // 다시 비교하므로, 받는 동안 이 기기에서 고치거나 지운 것이 이깁니다.
+      pulled = await store.mergeRemoteTasks(remote.tasks, sync.getTaskTombstones);
     }
 
     // 3. 올리기 — 저장소에서 새로 읽습니다. 화면 상태는 쓰지 않습니다.

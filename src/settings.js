@@ -4,7 +4,7 @@
 import { FONT_STEPS, DEFAULT_SETTINGS } from "./model.js";
 import * as store from "./store.js";
 import { exportBackup, importBackup, pickImportFile, daysSinceBackup } from "./backup.js";
-import { confirmDialog, toast } from "./ui.js";
+import { confirmDialog, toast, holdFocus } from "./ui.js";
 import * as sync from "./sync.js";
 import * as syncRunner from "./sync-runner.js";
 import * as journal from "./journal.js";
@@ -427,10 +427,9 @@ export function openSettingsSheet({ onChanged }) {
   function closeSheet() {
     detachJournal();
     if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-    document.removeEventListener("keydown", onKey);
+    release();
   }
-  function onKey(e) { if (e.key === "Escape") closeSheet(); }
+  const release = holdFocus(sheet, closeSheet);
   closeBtn.addEventListener("click", closeSheet);
   overlay.addEventListener("click", (e) => { if (e.target === overlay) closeSheet(); });
-  document.addEventListener("keydown", onKey);
 }

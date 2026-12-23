@@ -27,6 +27,7 @@
         <button type="button" class="ico" id="open-settings" aria-label="Settings">⚙</button>
       </header>
       <div class="body-scroll" id="body-scroll">
+        <div class="col">
         <section class="section" id="section-today">
           <div class="section-title">Today <span class="count" id="today-count"></span></div>
           <div class="today-slots" id="today-slots"></div>
@@ -35,6 +36,8 @@
           <div class="section-title">Today candidates <span class="count" id="candidates-count"></span></div>
           <div id="candidates-list"></div>
         </section>
+        </div>
+        <div class="col">
         <section class="section">
           <details class="collapsible" id="someday-details">
             <summary><span class="chevron">▸</span> Someday <span class="count" id="someday-count"></span></summary>
@@ -48,6 +51,7 @@
             <div class="group-list" id="done-list"></div>
           </details>
         </section>
+        </div>
       </div>
       <div class="add-wrap">
         <div class="chiprow" id="add-kind-chips" role="group" aria-label="New item kind"></div>

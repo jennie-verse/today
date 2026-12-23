@@ -34,7 +34,7 @@ test('Tier A centered dialogs stay clear of large safe-area insets (symmetric ma
 test('the build stamp in version.js matches VERSION in sw.js', () => {
   const stamp = read('../src/version.js').match(/APP_BUILD = ["']([^"']+)["']/)[1];
   assert.equal(read('../sw.js').match(/const VERSION = ["']([^"']+)["']/)[1], stamp);
-  assert.equal(stamp, '2026.11.17-duocheck2');
+  assert.equal(stamp, '2026.12.23-audit1');
 });
 
 test('overlay sheets stay between the landscape side safe-area insets', () => {

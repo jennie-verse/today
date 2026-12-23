@@ -18,7 +18,7 @@ let sharedPromise = null;
 
 async function api() {
   if (!sharedPromise) {
-    sharedPromise = import("../../shared/v1/sync.js").catch((cause) => {
+    sharedPromise = import("../../shared/v2/sync.js").catch((cause) => {
       sharedPromise = null;
       const error = new Error("The shared sync module could not be loaded.");
       error.type = "network";
@@ -176,9 +176,9 @@ function saveTaskTombstones(tombstones) {
 
 // 로컬에서 할 일을 지울 때 부릅니다. 다른 기기가 다시 살려 내지 않도록
 // 삭제 사실 자체를 동기화합니다(loom의 blockTombstones와 동일).
-export function recordTaskDeletion(task) {
+export function recordTaskDeletion(task, deletedAt) {
   if (!task || typeof task.id !== "string" || !task.id) return null;
-  const tombstone = { id: task.id, deletedAt: new Date().toISOString() };
+  const tombstone = { id: task.id, deletedAt: deletedAt || new Date().toISOString() };
   saveTaskTombstones(mergeTombstonesById(getTaskTombstones(), [tombstone]));
   return tombstone;
 }
@@ -299,9 +299,9 @@ function getImportedFocusEventIds() {
 }
 
 function saveImportedFocusEventIds(ids) {
-  // Cap growth — only the most recent ids need to be remembered to avoid
-  // re-importing; older monthly event files stop being worth re-scanning.
-  writeItem(KEYS.importedFocusEvents, JSON.stringify([...ids].slice(-1000)));
+  // Every monthly file is re-scanned on each sync, so every id still present in
+  // one of them has to be remembered (see the pruning in findUnimportedFocusEvents).
+  writeItem(KEYS.importedFocusEvents, JSON.stringify([...ids]));
 }
 
 // Returns events not yet imported, without marking them — the caller marks
@@ -316,20 +316,29 @@ export async function findUnimportedFocusEvents() {
   catch { return []; }
   const files = entries.filter((entry) => entry.type === "file" && /^focus\..+\.json$/i.test(entry.name));
   const imported = getImportedFocusEventIds();
+  const seen = new Set();
+  let complete = files.length > 0;
   const fresh = [];
   for (const entry of files) {
     let file;
     try { file = await Shared.readFile(cfg, entry.path); }
-    catch { continue; }
-    if (!file.exists) continue;
-    const events = parseJson(file.content, []);
-    if (!Array.isArray(events)) continue;
+    catch { complete = false; continue; }
+    const events = file.exists ? parseJson(file.content, null) : null;
+    if (!Array.isArray(events)) { complete = false; continue; }
     for (const event of events) {
-      if (!event || typeof event.id !== "string" || imported.has(event.id)) continue;
+      if (!event || typeof event.id !== "string") continue;
+      seen.add(event.id);
+      if (imported.has(event.id)) continue;
       if (event.kind !== "session.completed" && event.kind !== "session.ended") continue;
       if (!event.startedAt || !event.at || Number.isNaN(Date.parse(event.startedAt)) || Number.isNaN(Date.parse(event.at))) continue;
       fresh.push(event);
     }
+  }
+  // Forget only ids that no scanned file mentions any more, and only when every
+  // file could be read.
+  if (complete) {
+    const kept = [...getImportedFocusEventIds()].filter((id) => seen.has(id));
+    if (kept.length !== imported.size) saveImportedFocusEventIds(kept);
   }
   return fresh;
 }

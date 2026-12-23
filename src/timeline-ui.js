@@ -35,7 +35,7 @@ export async function initTimeline({ onTasksVisible = () => {} } = {}) {
   tasks.append(document.getElementById('body-scroll'), document.querySelector('.add-wrap')); app.append(tasks);
   const tabs = el('nav', 'today-tabs'); tabs.setAttribute('aria-label', 'Today views');
   const panel = el('section', 'timeline-panel'); panel.id = 'timeline-panel'; panel.hidden = true;
-  const state = { date: dateInZone(), entries: [], conflicts: [], view: getSettings().timelineView || 'timetable', tab: 'tasks', revision: 0 };
+  const state = { date: dateInZone(), entries: [], conflicts: [], view: getSettings().timelineView || 'timetable', tab: 'tasks', revision: 0, today: dateInZone() };
   const header = el('div', 'timeline-toolbar');
   const date = el('input', 'timeline-date'); date.type = 'date'; date.value = state.date; date.setAttribute('aria-label', 'Timeline date');
   const today = button('Today', () => changeDate(dateInZone()), 'btn ghost');
@@ -84,7 +84,13 @@ export async function initTimeline({ onTasksVisible = () => {} } = {}) {
   function setView(view) { state.view = view; setSettings({ timelineView: view }); render(); }
   // anchor = true only when the user moved to this date on purpose (date controls,
   // Today, first load); tab / view round-trips keep the scroll position.
-  function changeDate(value) { state.date = value; date.value = value; refresh(true); enableInput(); }
+  function changeDate(value) { state.date = value; state.today = dateInZone(); date.value = value; refresh(true); enableInput(); }
+  // Left open past midnight while showing "today": follow the calendar, unless
+  // text is waiting in the box (it was typed for the day on screen).
+  function followToday() {
+    if (state.date !== state.today || state.today === dateInZone() || input.value.trim() || saving) return false;
+    changeDate(dateInZone()); return true;
+  }
   function enableInput() {
     const onToday = state.date === dateInZone();
     save.disabled = saving || composing || !input.value.trim();
@@ -311,8 +317,9 @@ export async function initTimeline({ onTasksVisible = () => {} } = {}) {
     }); modal.box.addEventListener('close', unsubscribe, { once: true }); modal.box.showModal();
   }
   onTimelineChange(() => refresh());
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && !followToday()) refresh(); });
   const tick = () => {
+    if (!document.hidden) followToday();
     if (!document.hidden && state.tab === 'timeline') {
       for (const r of state.entries.filter(r => r.isRunning)) {
         const mark = [...content.querySelectorAll('.timeline-mark')].find(node => node.dataset.entryId === r.id);

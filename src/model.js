@@ -125,7 +125,7 @@ export function subtaskProgress(task) {
 // ---------- Today list (unlimited — no slot ceiling) ----------
 
 export function countTodaySlots(tasks, todayDateKey) {
-  return tasks.filter((t) => t.status === "today" && t.todayDate === todayDateKey).length;
+  return todaySlotTasks(tasks, todayDateKey).length;
 }
 
 // Today has no upper bound anymore; promotion is always allowed.
@@ -150,7 +150,9 @@ export function reconcileToday(tasks, todayDateKey) {
   const finalized = [];
   const next = [];
   for (const t of tasks) {
-    if (t.status === "today" && t.todayDate !== todayDateKey) {
+    // Only an earlier day is over. A later todayDate comes from a device whose
+    // calendar is ahead (another time zone) and is left alone.
+    if (t.status === "today" && !(t.todayDate >= todayDateKey)) {
       if (taskType(t) === "task") {
         rolled.push(t.id);
         next.push({ ...t, todayDate: todayDateKey, updatedAt: new Date().toISOString() });
@@ -162,6 +164,24 @@ export function reconcileToday(tasks, todayDateKey) {
     }
   }
   return { tasks: next, rolled, finalized };
+}
+
+// A deterministic stamp just after the row's own: every device that finalizes
+// the same row gets the same value, and any real edit made elsewhere is newer.
+export function nextStamp(updatedAt) {
+  const time = Date.parse(updatedAt);
+  return new Date(Number.isFinite(time) ? time + 1 : Date.now()).toISOString();
+}
+
+// Where a finalized Event/Note goes when Daybook did not take a record of it:
+// back to Someday, so its only copy is never lost. A date still ahead is kept
+// (an Event then returns to Today on that day).
+export function keepFinalized(task, todayDateKey) {
+  return {
+    ...task, status: "someday", todayDate: null, soon: false,
+    scheduledFor: task.scheduledFor >= todayDateKey ? task.scheduledFor : null,
+    updatedAt: nextStamp(task.updatedAt),
+  };
 }
 
 // "Today candidates" — Someday items whose scheduledFor is today. Never
@@ -185,9 +205,10 @@ export function doneTasksByDate(tasks) {
   return [...groups.entries()].sort((a, b) => (a[0] < b[0] ? 1 : -1));
 }
 
-// No upper bound: every Today-status task for the day is shown.
+// No upper bound: every Today-status task for the day is shown, including one
+// dated ahead by a device in a later time zone.
 export function todaySlotTasks(tasks, todayDateKey) {
-  return tasks.filter((t) => t.status === "today" && t.todayDate === todayDateKey);
+  return tasks.filter((t) => t.status === "today" && t.todayDate >= todayDateKey);
 }
 
 // Next `order` value for a status bucket — appended to the end of that
@@ -265,6 +286,21 @@ export function moveWithinTier(tierTasks, taskId, direction) {
   const aOrder = Number.isFinite(a.order) ? a.order : 0;
   const bOrder = Number.isFinite(b.order) ? b.order : 0;
   return [{ ...a, order: bOrder }, { ...b, order: aOrder }];
+}
+
+// Same move for a list where some `order` values are equal (items added on two
+// devices): swapping equal numbers changes nothing, so the whole list is
+// renumbered. Returns only the rows whose order changed.
+export function hasEqualOrders(list) {
+  return new Set(list.map((t) => t.order ?? 0)).size !== list.length;
+}
+export function renumberMove(list, taskId, neighborId, direction) {
+  const moved = list.find((t) => t.id === taskId);
+  const next = list.filter((t) => t.id !== taskId);
+  const at = next.findIndex((t) => t.id === neighborId);
+  if (!moved || at < 0) return [];
+  next.splice(direction < 0 ? at : at + 1, 0, moved);
+  return next.map((t, i) => ({ ...t, order: i })).filter((t, i) => next[i].order !== t.order);
 }
 
 // Event auto-promotion only (plan §3-3, §1.2): a "someday" event whose

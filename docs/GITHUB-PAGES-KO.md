@@ -7,7 +7,7 @@
 
 배포 allowlist에는 `.nojekyll`, `README.md`, `index.html`, manifest, `sw.js`, `assets/`, `docs/`, `icons/`, `licenses/`, `src/`만 포함합니다. `tests/`, `package*.json`, `.github/`, `node_modules/`는 배포하지 않습니다.
 
-모든 코드 경로가 `./` 상대 경로이므로 `/today/` 하위 경로에서 그대로 동작합니다. `../shared/v1/`, `../shared/v2/`처럼 형제 저장소도 상대 경로로 참조합니다 — GitHub Pages 사용자 사이트(`jennie-verse.github.io`)는 모든 저장소가 같은 오리진의 다른 경로이므로 이 참조가 성립합니다.
+모든 코드 경로가 `./` 상대 경로이므로 `/today/` 하위 경로에서 그대로 동작합니다. `../shared/v1/`(테마·글자 크기·백업), `../shared/v2/`(동기화·Journal)처럼 형제 저장소도 상대 경로로 참조합니다 — GitHub Pages 사용자 사이트(`jennie-verse.github.io`)는 모든 저장소가 같은 오리진의 다른 경로이므로 이 참조가 성립합니다.
 
 ## 업데이트할 때
 

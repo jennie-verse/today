@@ -3,17 +3,19 @@ import {
   normalizeTask, subtaskProgress, todayKey, taskType, dateKey, clampText,
   reconcileToday, todayCandidates, somedayTasks, todaySlotTasks,
   migrateOrder, sortTodayTiers, autoPromoteEvents, todayDoneTasks,
+  nextStamp, keepFinalized, hasEqualOrders, renumberMove,
   nextOrder, somedayFiltered, switchTaskKind, splitNoteLines, tasksFromNoteLines,
 } from "./model.js";
 import { parseNaturalLanguage } from "./nlp-date.js";
 import * as store from "./store.js";
 import * as journal from "./journal.js";
 import * as syncRunner from "./sync-runner.js";
-import { toast, confirmDialog, announce } from "./ui.js";
+import { toast, undoToast, confirmDialog, announce, holdFocus } from "./ui.js";
+import { readAddIntake } from "./intake.js";
 import { openSettingsSheet } from "./settings.js";
 
 import { initTimeline } from './timeline-ui.js';
-import { saveEntry, readSnapshot as readTimelineSnapshot, cleanEntry as cleanTimelineEntry } from './timeline-store.js';
+import { saveEntry, readSnapshot as readTimelineSnapshot, logFocusSession } from './timeline-store.js';
 import { zoneNow, isoAt, formatClock as formatClockAmPm } from './timeline-time.js';
 import { recoverRestore } from './data-transfer.js';
 const $ = (id) => document.getElementById(id);
@@ -30,24 +32,13 @@ async function loadTasks() {
 
 async function reconcile() {
   const { tasks, rolled, finalized } = reconcileToday(state.tasks, todayKey());
-  // Event/Note whose day ended still unmarked: never rolls forward — record
-  // its last-known state to the day it was still open for, then remove it
-  // locally. withoutJournalHook keeps the normal delete-tombstone from
-  // overwriting the record we just wrote by hand; sync still fires normally
-  // so the removal still propagates to other devices.
-  if (finalized.length) {
-    for (const task of finalized) {
-      await store.withoutJournalHook(() => store.deleteTaskById(task.id));
-    }
-    journal.recordRollover(finalized).catch(() => {});
-  }
-  if (!rolled.length) { state.tasks = tasks; }
-  else {
+  if (rolled.length) {
     const toWrite = tasks.filter((t) => rolled.includes(t.id));
     await store.bulkPutTasks(toWrite);
-    state.tasks = tasks;
     journal.recordRollover(toWrite).catch(() => {});
   }
+  state.tasks = tasks;
+  if (finalized.length) await finalizeEndedDay(finalized);
 
   // Event auto-promotion only (plan §3-3): a Someday event scheduled for
   // today moves to the top of Today. Tasks/notes are never auto-promoted.
@@ -57,6 +48,35 @@ async function reconcile() {
     await store.bulkPutTasks(toWrite);
     state.tasks = afterPromote;
   }
+}
+
+// Event/Note whose day ended still unmarked: it never rolls forward. Daybook
+// gets its last-known state for the day it was open for, and only once that
+// record is queued is the row removed here (journal: false keeps the normal
+// delete record from overwriting the one written by hand; the removal still
+// syncs). Without Journal this row is the only copy, so it goes to Someday.
+// So does an Event whose date is still to come.
+//
+// Both outcomes carry the same stamp, derived from the row itself: devices that
+// disagree converge (a removal wins a tie, because Daybook has the record), and
+// an edit made on another device in the meantime beats either.
+async function finalizeEndedDay(finalized) {
+  const key = todayKey();
+  const recorded = await Promise.race([
+    journal.recordRollover(finalized.filter((t) => !(t.scheduledFor >= key))),
+    new Promise((resolve) => { setTimeout(resolve, 5000, new Set()); }), // never hold the app back
+  ]).catch(() => new Set());
+  let kept = 0;
+  for (const task of finalized) {
+    if (recorded.has(task.id)) {
+      await store.replaceTaskIfUnchanged(task, null, { journal: false, deletedAt: nextStamp(task.updatedAt) });
+    } else {
+      const next = keepFinalized(task, key);
+      if (await store.replaceTaskIfUnchanged(task, next, { journal: false }) && next.scheduledFor !== key) kept += 1;
+    }
+  }
+  await loadTasks();
+  if (kept) toast(`Moved ${kept} unfinished ${kept === 1 ? "item" : "items"} from an earlier day to Someday`, { duration: 6000 });
 }
 
 // One-time additive migration: records saved before `type`/`order` existed
@@ -169,7 +189,11 @@ async function cancelTask(task) {
     canceledDate: todayKey(),
   });
   await store.putTask(next);
-  toast("Cancelled");
+  // No list shows cancelled items, so a slip has to be reversible right here.
+  undoToast("Cancelled", { onUndo: async () => {
+    try { await store.putTask(normalizeTask(task)); await refresh(); }
+    catch (err) { toast(err?.message || "Couldn't undo that"); }
+  } });
   await refresh();
 }
 
@@ -193,7 +217,7 @@ async function sendToFocus(task) {
     refresh();
   } catch { /* best-effort; Focus still opens even if the Timeline entry couldn't start */ }
   const params = new URLSearchParams({ task: task.title, from: "today", taskId: task.id });
-  location.href = `../focus/?${params.toString()}`;
+  location.href = `../focus/?${params.toString().replace(/\+/g, "%20")}`;
 }
 
 async function deleteTask(task) {
@@ -215,6 +239,7 @@ async function deleteTask(task) {
 // inferTaskAction) all stay consistent with every other mutation.
 function openTaskEditor(task) {
   const overlay = node("div", "overlay");
+  let release = () => {};
   const frame = node("div", "frame");
   const sheet = node("div", "sheet");
   sheet.setAttribute("role", "dialog");
@@ -336,18 +361,23 @@ function openTaskEditor(task) {
     if (!raw.trim()) { toast("Title is required."); return; }
     try {
       let next;
+      let movedTo = null;
       let startMinutes = null;
       let endMinutes = null;
       if (isNote) {
         next = normalizeTask({ ...task, title: raw, type: "note" });
       } else {
-        const parsed = parseNaturalLanguage(raw, { now: new Date() });
+        const parsed = parseNaturalLanguage(raw, { now: new Date(), dateOnly: true });
         startMinutes = timeInput ? timeValueToMinutes(timeInput.value) : task.scheduledAtMinutes;
         endMinutes = endTimeInput && hasRealTime(startMinutes) ? timeValueToMinutes(endTimeInput.value) : null;
         // Editing never changes kind — a Task stays a Task even if the text
         // or the time field includes a time; only "Change type" switches
         // kind. The time field is the single source of truth for the time
         // (empty = cleared); the text is only ever read for a date phrase.
+        // A new date after today takes the row out of Today: it would
+        // otherwise be closed at midnight, before the day it is meant for.
+        const later = task.status === "today" && parsed.scheduledFor > todayKey();
+        if (later) movedTo = parsed.scheduledFor;
         next = normalizeTask({
           ...task,
           title: parsed.title,
@@ -355,11 +385,12 @@ function openTaskEditor(task) {
           scheduledFor: parsed.scheduledFor ?? task.scheduledFor,
           scheduledAtMinutes: startMinutes,
           scheduledEndMinutes: endMinutes,
+          ...(later ? { status: "someday", todayDate: null, order: nextOrder(state.tasks, "someday") } : {}),
         });
       }
       await store.putTask(next);
       close();
-      toast("Task updated");
+      toast(movedTo ? `Moved to Someday · ${movedTo}` : "Task updated");
       if (!isNote) await maybeSyncTimelineOnSave(next, startMinutes, endMinutes);
       await refresh();
     } catch (err) {
@@ -369,9 +400,8 @@ function openTaskEditor(task) {
 
   function close() {
     if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-    document.removeEventListener("keydown", onKey);
+    release();
   }
-  function onKey(e) { if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) close(); }
   closeBtn.addEventListener("click", close);
   cancelBtn.addEventListener("click", close);
   saveBtn.addEventListener("click", save);
@@ -381,18 +411,19 @@ function openTaskEditor(task) {
     });
   }
   overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
-  document.addEventListener("keydown", onKey);
 
   sheet.append(header, body, foot);
   frame.appendChild(sheet);
   overlay.appendChild(frame);
   $("sheet-host").appendChild(overlay);
+  release = holdFocus(sheet, close);
   input.focus();
   input.select();
 }
 
 function openSubtaskEditor(task) {
   const overlay = node("div", "overlay");
+  let release = () => {};
   const frame = node("div", "frame");
   const sheet = node("div", "sheet");
   sheet.setAttribute("role", "dialog");
@@ -505,18 +536,17 @@ function openSubtaskEditor(task) {
 
   function close() {
     if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-    document.removeEventListener("keydown", onKey);
+    release();
     refresh();
   }
-  function onKey(e) { if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) close(); }
   closeBtn.addEventListener("click", close);
   overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
-  document.addEventListener("keydown", onKey);
 
   sheet.append(header, body);
   frame.appendChild(sheet);
   overlay.appendChild(frame);
   $("sheet-host").appendChild(overlay);
+  release = holdFocus(sheet, close);
 }
 
 // Move up/down (from the row's ⋯ menu) swaps `order` with the adjacent
@@ -528,6 +558,15 @@ async function moveTask(task, direction, tierList) {
   const targetIdx = idx + direction;
   if (idx < 0 || targetIdx < 0 || targetIdx >= tierList.length) return;
   const other = tierList[targetIdx];
+  // A Someday filter can hide rows, so equal numbers are looked for in the whole list.
+  const list = task.status === "someday" ? somedayFiltered(state.tasks) : tierList;
+  if (hasEqualOrders(list)) {
+    const updatedAt = new Date().toISOString();
+    const rows = renumberMove(list, task.id, other.id, direction).map((t) => ({ ...t, updatedAt }));
+    await store.bulkPutTasks(rows, { notify: true, journal: false });
+    await refresh();
+    return;
+  }
   const a = normalizeTask({ ...task, order: other.order ?? 0 });
   const b = normalizeTask({ ...other, order: task.order ?? 0 });
   await store.putTask(a);
@@ -559,6 +598,7 @@ async function changeTaskKind(task, kind) {
 
 function openKindSheet(task) {
   const overlay = node("div", "overlay");
+  let release = () => {};
   const frame = node("div", "frame");
   const sheet = node("div", "sheet");
   sheet.setAttribute("role", "dialog");
@@ -571,19 +611,18 @@ function openKindSheet(task) {
   const body = node("div", "sheet-body menu-list");
   function close() {
     if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-    document.removeEventListener("keydown", onKey);
+    release();
   }
-  function onKey(e) { if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) close(); }
   [["task", "☐ Task"], ["note", "— Note"], ["event", "⏱ Event"]].forEach(([kind, label]) => {
     body.appendChild(menuItemButton(label, () => { close(); changeTaskKind(task, kind); }));
   });
   overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
-  document.addEventListener("keydown", onKey);
   closeBtn.addEventListener("click", close);
   sheet.append(header, body);
   frame.appendChild(sheet);
   overlay.appendChild(frame);
   $("sheet-host").appendChild(overlay);
+  release = holdFocus(sheet, close);
 }
 
 // Turn into tasks (plan §4): shows the note verbatim, splits only on
@@ -593,6 +632,7 @@ function openKindSheet(task) {
 // is never modified or deleted.
 function openTurnIntoTasksSheet(note) {
   const overlay = node("div", "overlay");
+  let release = () => {};
   const frame = node("div", "frame");
   const sheet = node("div", "sheet");
   sheet.setAttribute("role", "dialog");
@@ -682,18 +722,17 @@ function openTurnIntoTasksSheet(note) {
 
   function close() {
     if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-    document.removeEventListener("keydown", onKey);
+    release();
   }
-  function onKey(e) { if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) close(); }
   cancelBtn.addEventListener("click", close);
   overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
-  document.addEventListener("keydown", onKey);
   closeBtn.addEventListener("click", close);
 
   sheet.append(header, body, foot);
   frame.appendChild(sheet);
   overlay.appendChild(frame);
   $("sheet-host").appendChild(overlay);
+  release = holdFocus(sheet, close);
 }
 
 function menuItemButton(label, onClick, { danger = false } = {}) {
@@ -710,6 +749,7 @@ function menuItemButton(label, onClick, { danger = false } = {}) {
 // relevant to stage 1's feature set — no Turn-into-tasks, no kind-switching.
 function openRowMenu(task, { context, tierList }) {
   const overlay = node("div", "overlay");
+  let release = () => {};
   const frame = node("div", "frame");
   const sheet = node("div", "sheet");
   sheet.setAttribute("role", "dialog");
@@ -724,9 +764,8 @@ function openRowMenu(task, { context, tierList }) {
 
   function close() {
     if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-    document.removeEventListener("keydown", onKey);
+    release();
   }
-  function onKey(e) { if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) close(); }
   function act(fn) { return () => { close(); fn(); }; }
 
   const kind = taskType(task);
@@ -778,13 +817,13 @@ function openRowMenu(task, { context, tierList }) {
   body.appendChild(menuItemButton("Delete", act(() => deleteTask(task)), { danger: true }));
 
   overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
-  document.addEventListener("keydown", onKey);
   closeBtn.addEventListener("click", close);
 
   sheet.append(header, body);
   frame.appendChild(sheet);
   overlay.appendChild(frame);
   $("sheet-host").appendChild(overlay);
+  release = holdFocus(sheet, close);
 }
 
 // 00:00 is the all-day placeholder (no time set) and stays unadorned;
@@ -832,6 +871,7 @@ function dayMinutesToMs(dateKeyStr, minutes) {
 function openTimePromptSheet({ title, initialValue = "" }) {
   return new Promise((resolvePromise) => {
     const overlay = node("div", "overlay");
+    let release = () => {};
     const frame = node("div", "frame");
     const sheet = node("div", "sheet");
     sheet.setAttribute("role", "dialog");
@@ -862,20 +902,19 @@ function openTimePromptSheet({ title, initialValue = "" }) {
       if (settled) return;
       settled = true;
       if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-      document.removeEventListener("keydown", onKey);
+      release();
       resolvePromise(value);
     }
-    function onKey(e) { if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) finish(null); }
     closeBtn.addEventListener("click", () => finish(null));
     cancelBtn.addEventListener("click", () => finish(null));
     saveBtn.addEventListener("click", () => finish(timeValueToMinutes(input.value) != null ? input.value : null));
     overlay.addEventListener("click", (e) => { if (e.target === overlay) finish(null); });
-    document.addEventListener("keydown", onKey);
 
     sheet.append(header, body, foot);
     frame.appendChild(sheet);
     overlay.appendChild(frame);
     $("sheet-host").appendChild(overlay);
+    release = holdFocus(sheet, () => finish(null));
     input.focus();
   });
 }
@@ -890,6 +929,7 @@ function openTimePromptSheet({ title, initialValue = "" }) {
 function openEndTimeChoiceSheet() {
   return new Promise((resolvePromise) => {
     const overlay = node("div", "overlay");
+    let release = () => {};
     const frame = node("div", "frame");
     const sheet = node("div", "sheet");
     sheet.setAttribute("role", "dialog");
@@ -905,9 +945,8 @@ function openEndTimeChoiceSheet() {
 
     function close() {
       if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-      document.removeEventListener("keydown", onKey);
+      release();
     }
-    function onKey(e) { if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) { close(); resolvePromise({ mode: "later" }); } }
     function act(fn) { return () => { close(); fn(); }; }
 
     body.appendChild(menuItemButton("Set end time…", act(async () => {
@@ -918,13 +957,13 @@ function openEndTimeChoiceSheet() {
     body.appendChild(menuItemButton("Decide later", act(() => resolvePromise({ mode: "later" }))));
 
     overlay.addEventListener("click", (e) => { if (e.target === overlay) { close(); resolvePromise({ mode: "later" }); } });
-    document.addEventListener("keydown", onKey);
     closeBtn.addEventListener("click", () => { close(); resolvePromise({ mode: "later" }); });
 
     sheet.append(header, body);
     frame.appendChild(sheet);
     overlay.appendChild(frame);
     $("sheet-host").appendChild(overlay);
+    release = holdFocus(sheet, () => { close(); resolvePromise({ mode: "later" }); });
   });
 }
 
@@ -1002,16 +1041,18 @@ async function maybeLogTaskToTimeline(task) {
   if (!logIt) return;
   const nowMinutes = currentMinutesOfDay();
   let startMinutes = task.scheduledAtMinutes;
-  if (!hasRealTime(startMinutes)) {
+  // Done before the planned start: the plan is not when it began.
+  const early = hasRealTime(startMinutes) && startMinutes > nowMinutes;
+  if (early || !hasRealTime(startMinutes)) {
     const addStart = await confirmDialog({
       title: "Add a start time?",
-      message: "No start time was set for this task.",
+      message: early ? "This task was planned to start later than now." : "No start time was set for this task.",
       confirmLabel: "Add start time",
       cancelLabel: "Use now for both",
     });
     if (addStart) {
       const value = await openTimePromptSheet({ title: "Start time", initialValue: minutesToTimeValue(nowMinutes) });
-      startMinutes = value != null ? timeValueToMinutes(value) : nowMinutes;
+      startMinutes = value != null ? Math.min(timeValueToMinutes(value), nowMinutes) : nowMinutes;
     } else {
       startMinutes = nowMinutes;
     }
@@ -1262,6 +1303,7 @@ function wireAddBar() {
         scheduledAtMinutes: parsed?.scheduledAtMinutes,
       });
       await store.putTask(task);
+      if (intakePending) clearIntakeAddress();
       // A slow save must not erase text typed for the next item.
       if (field.value === raw) field.value = "";
       await refresh();
@@ -1285,83 +1327,88 @@ function wireAddBar() {
 
 // ---------- URL intake (?add= / ?start=) — used by Focus's handoffs ----------
 
-// A running Focus session may already have started a Current activity entry
-// here (see sendToFocus / the ?start= branch below). Finishing it completes
-// that same entry instead of leaving it open forever and adding a duplicate;
-// the auto-import in sync-runner.js uses the same matching rule.
-async function completeOrCreateTimelineEntry({ title, startedAt, endedAt, zone }) {
-  try {
-    const snapshot = await readTimelineSnapshot(["timelineEntries"]);
-    const running = snapshot.timelineEntries.map(cleanTimelineEntry).find((r) => r.isRunning && !r.deletedAt && r.title === title);
-    if (running) {
-      await saveEntry({ ...running, endedAt, isRunning: false }, { expectedRevision: running.revisionId });
-      return;
-    }
-  } catch { /* fall through to creating a plain completed entry */ }
-  await saveEntry({ title, startedAt, endedAt, timeZone: zone, isRunning: false }, { allowFuture: true });
+// The address is the only other copy of the text until it is saved.
+let intakePending = false;
+function clearIntakeAddress() {
+  intakePending = false;
+  try { history.replaceState({}, "", location.pathname); } catch { /* ignore */ }
 }
 
-function handleUrlIntake() {
-  let params;
-  try { params = new URLSearchParams(location.search); } catch { return; }
-  const add = params.get("add");
-  const start = params.get("start");
-  const fromParam = params.get("from");
-  const startedAtRaw = params.get("startedAt");
-  const endedAtRaw = params.get("endedAt");
-  try { history.replaceState({}, "", location.pathname + location.hash); } catch { /* ignore */ }
+// Saving failed (storage full or blocked): put the text where it can be seen,
+// copied and sent again. The address stays, so a reload tries again too.
+function keepIntakeText(text, error) {
+  const long = text.length > LIMITS.title || text.includes("\n");
+  state.settings = { ...state.settings, lastAddKind: long ? "note" : "task" };
+  applyAddKindUI();
+  const field = long ? $("add-textarea") : $("add-input");
+  field.value = text;
+  toast(`Not saved — ${error?.message || "storage is unavailable"}. The text is in the box below.`, { duration: 15000 });
+}
+
+async function handleUrlIntake() {
+  let params, intake;
+  try {
+    params = new URLSearchParams(location.search);
+    // A bare "#" at the very end leaves location.hash empty but is still text.
+    intake = readAddIntake(location.search, location.hash || (location.href.endsWith("#") ? "#" : ""));
+  } catch { return; }
 
   // Focus hands off a session that just started, before it knows the end
   // time — this starts a Current activity entry the same way Today's own
   // Start button does, so an end time can be added manually whenever.
-  if (fromParam === "focus" && start != null && start.trim()) {
-    const title = clampText(start, 140);
+  const start = params.get("start");
+  if (!intake && params.get("from") === "focus" && start?.trim()) {
     const zone = zoneNow();
-    const startedAtMs = startedAtRaw ? Date.parse(startedAtRaw) : NaN;
-    saveEntry({ title, startedAt: isoAt(Number.isFinite(startedAtMs) ? startedAtMs : Date.now(), zone), endedAt: null, timeZone: zone, isRunning: true }, { switchCurrent: true })
-      .then(refresh)
-      .then(() => toast("Added to Today's timeline — add an end time when you finish."))
-      .catch(() => toast("Could not start a timeline entry."));
+    const startedAtMs = Date.parse(params.get("startedAt") || "");
+    clearIntakeAddress();
+    try {
+      await saveEntry({ title: clampText(start, 140), startedAt: isoAt(Number.isFinite(startedAtMs) ? startedAtMs : Date.now(), zone), endedAt: null, timeZone: zone, isRunning: true }, { switchCurrent: true });
+      await refresh();
+      toast("Added to Today's timeline — add an end time when you finish.");
+    } catch { toast("Could not start a timeline entry."); }
     return;
   }
 
-  if (add == null) return;
-  if (!add.trim()) return;
-
-  // Focus hands off a finished session, not a new someday item — it already
-  // knows its own start/end, so this creates a completed Done task plus a
-  // matching Timeline entry instead of running the NL date parser on it.
-  const startedAtMs = startedAtRaw ? Date.parse(startedAtRaw) : NaN;
-  const endedAtMs = endedAtRaw ? Date.parse(endedAtRaw) : NaN;
-  if (fromParam === "focus" && Number.isFinite(startedAtMs) && Number.isFinite(endedAtMs)) {
-    const title = clampText(add, LIMITS.title);
-    if (!title) return;
-    const zone = zoneNow();
-    store.putTask(normalizeTask({
-      title, type: "task", status: "done", order: nextOrder(state.tasks, "done"),
-      doneAt: new Date(endedAtMs).toISOString(), doneDate: dateKey(new Date(endedAtMs)), source: "focus",
-    }))
-      .then(() => completeOrCreateTimelineEntry({
-        title: clampText(add, 140),
-        startedAt: isoAt(startedAtMs, zone), endedAt: isoAt(endedAtMs, zone), zone,
-      }).catch(() => { /* Timeline entry is best-effort; the Done task above is already saved */ }))
-      .then(refresh)
-      .then(() => toast("Logged from Focus"));
+  if (!intake || !intake.text.trim()) {
+    if (location.search) clearIntakeAddress();
     return;
   }
-
-  const parsed = parseNaturalLanguage(add, { now: new Date() });
-  // clip readiness (plan §5/stage 2 prep): accept ?from=clip the same way
-  // ?from=tide is already accepted. clip doesn't exist yet — inert until it
-  // does, but today-side handling is ready.
-  const source = fromParam === "tide" ? "tide" : fromParam === "clip" ? "clip" : "manual";
-  const type = Number.isFinite(parsed.scheduledAtMinutes) ? "event" : "task";
-  store.putTask(normalizeTask({
-    title: parsed.title, type, status: "someday", order: nextOrder(state.tasks, "someday"),
-    scheduledFor: parsed.scheduledFor, scheduledAtMinutes: parsed.scheduledAtMinutes, source,
-  }))
-    .then(refresh)
-    .then(() => toast(`Added to Someday from ${source === "tide" ? "Tide" : source === "clip" ? "Clip" : "link"}`));
+  const { text, from, startedAt, endedAt } = intake;
+  const fromFocus = from === "focus" && Number.isFinite(startedAt) && Number.isFinite(endedAt);
+  intakePending = true;
+  let message;
+  try {
+    if (fromFocus) {
+      // Focus hands off a finished session, not a new someday item — it already
+      // knows its own start/end, so this creates a completed Done task plus a
+      // matching Timeline entry instead of running the NL date parser on it.
+      await store.putTask(normalizeTask({
+        title: text, type: "task", status: "done", order: nextOrder(state.tasks, "done"),
+        doneAt: new Date(endedAt).toISOString(), doneDate: dateKey(new Date(endedAt)), source: "focus",
+      }));
+      message = "Logged from Focus";
+    } else {
+      // Longer than a Task title: a Note keeps it whole.
+      const isNote = text.trim().length > LIMITS.title;
+      const parsed = isNote ? { title: text } : parseNaturalLanguage(text, { now: new Date() });
+      const source = from === "tide" ? "tide" : from === "clip" ? "clip" : "manual";
+      await store.putTask(normalizeTask({
+        title: parsed.title, type: isNote ? "note" : Number.isFinite(parsed.scheduledAtMinutes) ? "event" : "task",
+        status: "someday", order: nextOrder(state.tasks, "someday"),
+        scheduledFor: parsed.scheduledFor, scheduledAtMinutes: parsed.scheduledAtMinutes, source,
+      }));
+      message = `Added to Someday from ${source === "tide" ? "Tide" : source === "clip" ? "Clip" : "link"}`;
+      if (isNote) message += text.trim().length > LIMITS.note ? ` as a note, cut at ${LIMITS.note} characters` : " as a note";
+    }
+  } catch (error) {
+    keepIntakeText(text.trim(), error);
+    return;
+  }
+  clearIntakeAddress();
+  // Best-effort: the Done task above is already saved.
+  if (fromFocus) await logFocusSession({ title: text, startedAt, endedAt }).catch(() => {});
+  await refresh().catch(() => {});
+  toast(message);
 }
 
 // ---------- boot ----------
@@ -1380,8 +1427,8 @@ async function boot() {
   });
   await refresh();
   const timeline = await initTimeline({ onTasksVisible: () => refresh().catch(error => toast(error.message)) });
-  handleUrlIntake();
   wireAddBar();
+  handleUrlIntake();
   $("open-settings").addEventListener("click", () => {
     openSettingsSheet({ onChanged: (settings) => { state.settings = settings; applyFont(); applyAddKindUI(); timeline.refresh(); refresh().catch(() => toast("Couldn’t refresh tasks. Please reopen Today.")); } });
   });

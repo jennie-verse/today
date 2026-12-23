@@ -1,5 +1,5 @@
 // Keep VERSION in step with APP_BUILD in ./src/version.js.
-const VERSION = "2026.11.17-duocheck2";
+const VERSION = "2026.12.23-audit1";
 const CACHE_NAME = `today-${VERSION}`;
 
 const APP_SHELL = [
@@ -17,7 +17,7 @@ const APP_SHELL = [
   "./src/timeline-sync.js",
   "./src/timeline-markdown.js",
   "./src/data-transfer.js",
-
+  "./src/intake.js",
   "./src/version.js",
   "./src/model.js",
   "./src/nlp-date.js",
@@ -38,7 +38,7 @@ const APP_SHELL = [
 // can be cached. Added one by one rather than with addAll: a single failure
 // there must not stop the whole app from installing.
 const OPTIONAL_ASSETS = [
-  "../shared/v1/sync.js",
+  "../shared/v2/sync.js",
   "../shared/v2/journal.js",
 ];
 
@@ -57,8 +57,7 @@ self.addEventListener("install", (event) => {
     await Promise.all(OPTIONAL_ASSETS.map(async (path) => {
       try {
         const response = await fetch(new URL(path, self.registration.scope), { cache: "reload" });
-        if (!response.ok) throw new Error(`Missing app asset: ${path}`);
-      await cache.put(path, response);
+        if (response.ok) await cache.put(path, response);
       } catch { /* the fetch handler caches it on a later run */ }
     }));
     await self.skipWaiting();
@@ -87,18 +86,25 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
+  // Opening the app (with or without ?add=…) always resolves to the installed
+  // index.html, so a long link never depends on the server and the text in the
+  // address is never stored. Any other page goes to the network untouched.
+  const isPage = request.mode === "navigate";
+  const scopePath = new URL(self.registration.scope).pathname;
+  const isShell = isPage && (url.pathname === scopePath || url.pathname === `${scopePath}index.html`);
+  if (isPage && !isShell) return;
+
   event.respondWith((async () => {
     const cache = await caches.open(CACHE_NAME);
-    const cached = await cache.match(request);
+    const cached = await cache.match(isShell ? "./index.html" : request);
     if (cached) return cached;
     try {
       const response = await fetch(request);
-      if (response.ok && response.type === "basic") cache.put(request, response.clone());
+      if (!isPage && !url.search && response.ok && response.type === "basic") {
+        event.waitUntil(cache.put(request, response.clone()).catch(() => {}));
+      }
       return response;
     } catch {
-      if (request.mode === "navigate") {
-        return (await cache.match("./index.html")) || Response.error();
-      }
       return Response.error();
     }
   })());

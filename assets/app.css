@@ -473,11 +473,8 @@ input[type="text"], input[type="password"], input[type="date"], input[type="time
     align-content: start;
     align-items: start;
   }
-  .body-scroll > #section-today { grid-column: 1; grid-row: 1; }
-  .body-scroll > #section-candidates { grid-column: 1; grid-row: 2; }
-  .body-scroll > .section:nth-of-type(3) { grid-column: 2; grid-row: 1 / span 2; }
-  .body-scroll > .section:nth-of-type(4) { grid-column: 2; grid-row: 3; }
-  .body-scroll > :not(.section) { grid-column: 1 / -1; }
+  /* Each column stacks on its own, so a long Today never pushes Done down. */
+  .body-scroll > :not(.col) { grid-column: 1 / -1; }
   .timeline-content { padding-inline: 16px; }
   .timeline-toolbar, .timeline-viewbar { padding-inline: 16px; }
 }

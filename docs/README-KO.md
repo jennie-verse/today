@@ -22,6 +22,7 @@ today/
 ├─ src/
 │  ├─ version.js               APP_BUILD — sw.js의 VERSION과 반드시 같아야 함
 │  ├─ model.js                 항목 검증, Someday/Done/후보 분류, 미완료 이월
+│  ├─ intake.js                ?add= 주소로 받은 글 읽기 (&·#·+ 보존)
 │  ├─ nlp-date.js              자연어 날짜·시각 파서 (정규식만, AI 없음)
 │  ├─ store.js                 IndexedDB(`today-db`) 저장, localStorage 설정
 │  ├─ sync.js                  webapp-data 기기 간 동기화(2026-08-26 추가, 기본 꺼짐) + Journal 인증용 device name/token

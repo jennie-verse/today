@@ -16,6 +16,7 @@ export async function exportData() {
 export async function restoreData(data, { replace = false, expectedSignature } = {}) {
   const baseline = journal.exportActivityLedger();
   const at = new Date().toISOString();
+  const deleted = new Map(sync.getTaskTombstones().map(r => [r.id, r.deletedAt]));
   const result = await atomicData(ALL, s => {
     if (s.timelineMeta.some(r => r.key === 'restorePending')) throw new Error('A restore is still pending. Retry it in Settings first.');
     if (expectedSignature && expectedSignature !== signature(s)) throw new Error('Records changed after import. Undo was not applied; your newer edits are kept.');
@@ -24,6 +25,13 @@ export async function restoreData(data, { replace = false, expectedSignature } =
     const tasks = new Map((replace ? [] : s.tasks).map(r => [r.id, r]));
     for (const task of data.tasks) {
       const old = tasks.get(task.id);
+      // Deleted here or on a synced device: importing it is a newer decision, or the
+      // next sync would remove it again. Any other row keeps its own time, so a newer
+      // edit on another device still wins.
+      if (!replace && !old && deleted.has(task.id)) {
+        tasks.set(task.id, { ...task, updatedAt: new Date(Math.max(Date.now(), Date.parse(deleted.get(task.id)) + 1, Date.parse(task.updatedAt))).toISOString() });
+        continue;
+      }
       if (replace || !old || Date.parse(task.updatedAt) > Date.parse(old.updatedAt)) tasks.set(task.id, replace ? { ...task, updatedAt: new Date(Math.max(Date.now(), Date.parse(task.updatedAt) + 1, ...s.tasks.filter(r => r.id === task.id).map(r => Date.parse(r.updatedAt) + 1))).toISOString() } : task);
     }
     let entries = s.timelineEntries.map(cleanEntry), conflicts = s.timelineConflicts;

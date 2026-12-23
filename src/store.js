@@ -81,14 +81,14 @@ function reqToPromise(req) {
 }
 
 // ---------- change hooks (journal.js and sync-runner.js listen here) ----------
-// Mirrors loom's store.js: a local mutation notifies both hooks, but a pull
-// from sync writes through withoutTaskHook() so an incoming remote change
-// doesn't re-queue a Journal record or re-trigger tombstone bookkeeping.
+// A local mutation notifies both hooks. Rows that arrive from sync go through
+// mergeRemoteTasks(), which notifies neither, so an incoming change does not
+// re-queue a Journal record or re-trigger tombstone bookkeeping. This is decided
+// per write (never by a global flag): an edit the user makes while a pull is
+// running must still be recorded.
 
 let journalTaskChangeHook = null;
 let syncTaskChangeHook = null;
-let hookSuppressed = false;
-let journalHookSuppressed = false;
 
 export function setJournalTaskChangeHook(fn) {
   journalTaskChangeHook = typeof fn === "function" ? fn : null;
@@ -97,28 +97,13 @@ export function setSyncTaskChangeHook(fn) {
   syncTaskChangeHook = typeof fn === "function" ? fn : null;
 }
 
-export async function withoutTaskHook(fn) {
-  hookSuppressed = true;
-  try { return await fn(); }
-  finally { hookSuppressed = false; }
-}
-
-// Suppresses only the Journal hook (sync still fires normally). Used when a
-// mutation's Journal record is written by hand instead of by the generic
-// next/previous-status inference — e.g. finalizing an Event/Note whose day
-// ended still unmarked: the item is deleted locally (and must still tombstone
-// for cross-device sync), but the Journal record it leaves behind is its
-// last-known state, not a deletion tombstone.
-export async function withoutJournalHook(fn) {
-  journalHookSuppressed = true;
-  try { return await fn(); }
-  finally { journalHookSuppressed = false; }
-}
-
-export function notifyTaskChange(next, previous) {
-  if (hookSuppressed) return;
-  if (syncTaskChangeHook) { try { syncTaskChangeHook(next, previous); } catch { /* sync never blocks a local save */ } }
-  if (!journalHookSuppressed && journalTaskChangeHook) { try { journalTaskChangeHook(next, previous); } catch { /* journal-only, must not break saves */ } }
+// journal: false skips only the Journal hook. Used when a mutation's Journal
+// record is written by hand instead of by the generic next/previous-status
+// inference — e.g. finalizing an Event/Note whose day ended still unmarked: the
+// Journal record it leaves behind is its last-known state, not a deletion.
+export function notifyTaskChange(next, previous, { journal = true, deletedAt } = {}) {
+  if (syncTaskChangeHook) { try { syncTaskChangeHook(next, previous, { deletedAt }); } catch { /* sync never blocks a local save */ } }
+  if (journal && journalTaskChangeHook) { try { journalTaskChangeHook(next, previous); } catch { /* journal-only, must not break saves */ } }
 }
 
 // ---------- tasks ----------
@@ -141,12 +126,71 @@ export async function putTask(task) {
   return task;
 }
 
+function stamp(item) {
+  return String(item?.updatedAt || "");
+}
+
+// Replaces (or, when `next` is null, deletes) a row only if it is still the
+// version the caller looked at. Returns false when it changed in the meantime.
+export async function replaceTaskIfUnchanged(seen, next, options = {}) {
+  const db = await openDB();
+  const changed = await new Promise((resolve, reject) => {
+    const transaction = db.transaction("tasks", "readwrite");
+    const taskStore = transaction.objectStore("tasks");
+    let written = false;
+    transaction.oncomplete = () => resolve(written);
+    transaction.onerror = () => reject(transaction.error || new Error("Couldn't save tasks"));
+    transaction.onabort = () => reject(transaction.error || new Error("Task save was cancelled"));
+    const request = taskStore.get(seen.id);
+    request.onsuccess = () => {
+      if (!request.result || stamp(request.result) !== stamp(seen)) return;
+      if (next) taskStore.put(next); else taskStore.delete(seen.id);
+      written = true;
+    };
+  });
+  if (changed) notifyTaskChange(next, seen, options);
+  return changed;
+}
+
+// Applies one sync pull in a single transaction: every row is compared with
+// what is stored at that moment, so an edit or delete made while the network
+// was busy is never overwritten. `readTombstones` is called inside the
+// transaction to see the newest local deletions too.
+export async function mergeRemoteTasks(tasks, readTombstones) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction("tasks", "readwrite");
+    const taskStore = transaction.objectStore("tasks");
+    let changed = 0;
+    transaction.oncomplete = () => resolve(changed);
+    transaction.onerror = () => reject(transaction.error || new Error("Couldn't save tasks"));
+    transaction.onabort = () => reject(transaction.error || new Error("Task save was cancelled"));
+    const request = taskStore.getAll();
+    request.onsuccess = () => {
+      const current = new Map((request.result || []).map((task) => [task.id, task]));
+      const deleted = new Map(readTombstones().map((item) => [item.id, String(item.deletedAt)]));
+      for (const [id, deletedAt] of deleted) {
+        if (!current.has(id) || deletedAt < stamp(current.get(id))) continue;
+        taskStore.delete(id);
+        current.delete(id);
+        changed += 1;
+      }
+      for (const task of tasks) {
+        if (deleted.has(task.id) && deleted.get(task.id) >= stamp(task)) continue;
+        if (current.has(task.id) && stamp(task) <= stamp(current.get(task.id))) continue;
+        taskStore.put(task);
+        changed += 1;
+      }
+    };
+  });
+}
+
 // Used by reconciliation (bulk status change) and backup restore — skips the
 // per-item change hook since these are bulk/background writes, matching
 // loom's bulkPutBlocks (journalOnly bulk path).
 // Resolve only after the whole transaction commits. In particular, a bad
 // imported row must never leave an earlier clear/put partially applied.
-export async function bulkPutTasks(tasks, { replace = false, notify = false } = {}) {
+export async function bulkPutTasks(tasks, { replace = false, notify = false, journal = true } = {}) {
   const db = await openDB();
   let previous = [];
   await new Promise((resolve, reject) => {
@@ -171,9 +215,9 @@ export async function bulkPutTasks(tasks, { replace = false, notify = false } = 
     const byId = new Map(previous.map((task) => [task.id, task]));
     const incomingIds = new Set(tasks.map((task) => task.id));
     if (replace) {
-      for (const task of previous) if (!incomingIds.has(task.id)) notifyTaskChange(null, task);
+      for (const task of previous) if (!incomingIds.has(task.id)) notifyTaskChange(null, task, { journal });
     }
-    for (const task of tasks) notifyTaskChange(task, byId.get(task.id) || null);
+    for (const task of tasks) notifyTaskChange(task, byId.get(task.id) || null, { journal });
   }
   return tasks;
 }

@@ -2,7 +2,7 @@
 
 import * as store from "./store.js";
 import { pad2, STATUSES, TYPES } from "./model.js";
-import { toast, undoToast, confirmDialog } from "./ui.js";
+import { toast, undoToast, confirmDialog, holdFocus } from "./ui.js";
 import { exportData, restoreData } from './data-transfer.js';
 import { validateCollection } from './timeline-model.js';
 
@@ -155,7 +155,8 @@ function pickImportMode() {
     sheet.appendChild(body); sheet.appendChild(foot);
     frame.appendChild(sheet); overlay.appendChild(frame);
     document.getElementById("sheet-host").appendChild(overlay);
-    function close(v) { if (overlay.parentNode) overlay.parentNode.removeChild(overlay); resolve(v); }
+    const release = holdFocus(sheet, () => close(null));
+    function close(v) { if (overlay.parentNode) overlay.parentNode.removeChild(overlay); release(); resolve(v); }
     mergeBtn.addEventListener("click", () => close("merge"));
     replaceBtn.addEventListener("click", () => close("replace"));
     cancel.addEventListener("click", () => close(null));

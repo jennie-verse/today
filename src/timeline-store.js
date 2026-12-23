@@ -1,6 +1,6 @@
-import { isoAt } from './timeline-time.js';
+import { isoAt, dateInZone, zoneNow } from './timeline-time.js';
 import { openDB } from './store.js';
-import { newId, reviseEntry, mergeEntries, validateCollection } from './timeline-model.js';
+import { newId, reviseEntry, mergeEntries, validateCollection, validateEntry } from './timeline-model.js';
 export const TIMELINE_STORES = ['timelineEntries', 'timelineConflicts', 'timelineMeta'];
 const listeners = new Set();
 let channel;
@@ -99,6 +99,62 @@ export async function saveEntry(draft, { expectedRevision = null, switchCurrent 
     }, value: next };
   });
   notifyTimeline(); return result;
+}
+// The same finished Focus session can reach Today by its "Send to Today" link and
+// by the automatic import, on several devices. Same title, same end minute and a
+// start no later than the session's (a Current entry may begin before the timer
+// did) means it is already here. A deleted match counts: it was removed on purpose.
+const isSession = (row, { title, start, end }) => !row.isRunning && row.endedAt && row.title === title
+  && Date.parse(row.endedAt) === end && Date.parse(row.startedAt) <= start;
+const safeId = value => (/^[a-zA-Z0-9:_-]{1,128}$/.test(value) ? value : newId());
+export async function logFocusSession({ eventId = '', title, startedAt, endedAt, zone = zoneNow() }) {
+  const name = String(title || 'Focus session').replace(/\s+/g, ' ').trim().slice(0, 140);
+  const start = Date.parse(isoAt(startedAt, zone)), end = Date.parse(isoAt(endedAt, zone));
+  const result = await atomicData(TIMELINE_STORES, snapshot => {
+    const entries = snapshot.timelineEntries.map(cleanEntry);
+    if (entries.some(r => isSession(r, { title: name, start, end }) || (eventId && r.id === `focus:${eventId}`))) return { value: null };
+    const running = entries.find(r => r.isRunning && !r.deletedAt && r.title === name && Date.parse(r.startedAt) <= end);
+    // Everything about an imported entry is derived from the event, so two devices
+    // that import it at the same moment write the same record, not two.
+    const at = new Date(endedAt).toISOString();
+    let next;
+    if (running) {
+      next = reviseEntry({ ...running, endedAt: isoAt(endedAt, running.timeZone), isRunning: false }, running, eventId ? { now: endedAt } : {});
+      if (eventId) next.revisionId = safeId(`${eventId}:${running.revisionId}`);
+    } else {
+      next = reviseEntry({ title: name, startedAt: isoAt(startedAt, zone), endedAt: isoAt(endedAt, zone), timeZone: zone, isRunning: false });
+      if (eventId && safeId(`focus:${eventId}`) === `focus:${eventId}`) Object.assign(next, {
+        id: `focus:${eventId}`, createdAt: at, updatedAt: at, bucket: dateInZone(endedAt, 'UTC').slice(0, 7),
+        revisionId: safeId(`${eventId}:${zone.replace(/[^a-zA-Z0-9-]/g, '_')}`),
+      });
+    }
+    validateEntry(next);
+    return { writes: { timelineEntries: [...entries.filter(r => r.id !== next.id), next],
+      timelineMeta: dirtyMeta(snapshot.timelineMeta, [next.bucket]) }, value: next };
+  });
+  if (result) notifyTimeline();
+  return result;
+}
+// A link handled on one device and an import on another still give two entries.
+// Remove the untouched imported one, again with a record every device derives alike.
+export async function collapseFocusDuplicates() {
+  const removed = await atomicData(TIMELINE_STORES, snapshot => {
+    const entries = snapshot.timelineEntries.map(cleanEntry), changed = new Map();
+    for (const row of entries) {
+      if (row.deletedAt || row.baseRevisionId || !row.id.startsWith('focus:') || !row.endedAt) continue;
+      if (snapshot.timelineConflicts.some(r => r.id === row.id)) continue;
+      const session = { title: row.title, start: Date.parse(row.startedAt), end: Date.parse(row.endedAt) };
+      if (!entries.some(r => r.id !== row.id && !r.id.startsWith('focus:') && !r.deletedAt && isSession(r, session))) continue;
+      const at = new Date(Date.parse(row.updatedAt) + 1).toISOString();
+      changed.set(row.id, { ...row, deletedAt: at, updatedAt: at, baseRevisionId: row.revisionId,
+        revisionId: safeId(`dup:${row.revisionId}`), supersedes: [row.revisionId] });
+    }
+    if (!changed.size) return { value: 0 };
+    return { writes: { timelineEntries: entries.map(r => changed.get(r.id) || r),
+      timelineMeta: dirtyMeta(snapshot.timelineMeta, [...changed.values()].map(r => r.bucket)) }, value: changed.size };
+  });
+  if (removed) notifyTimeline();
+  return removed;
 }
 export async function mergeRemote(rows, conflicts = []) {
   validateCollection(rows); validateCollection(conflicts, { uniqueIds: false });
