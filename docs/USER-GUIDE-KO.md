@@ -84,7 +84,7 @@
 - **Task(Soon 표시)** — 마찬가지로 오늘로 이어지지만, 아직 처리 전인 그 하루에 대해서는 Daybook에 기록을 남기지 않습니다(완료되거나 취소된 날에만 기록됩니다).
 - **Event/Note** — 다음 날 Today로 이어지지 않습니다.
   - **Journal이 켜져 있으면** 그날의 Daybook에 마지막 상태로 기록되고 Today 앱에서는 사라집니다.
-  - **Journal이 꺼져 있거나 기록을 전송 대기열에 넣지 못했으면** 지우지 않고 **Someday로 옮긴 뒤** `Moved … to Someday` 안내를 띄웁니다.
+  - **Journal이 꺼져 있거나, "Upload titles to private Journal"이 꺼져 있거나, 기록을 전송 대기열에 넣지 못했으면** 지우지 않고 **Someday로 옮긴 뒤** `Moved … to Someday` 안내를 띄웁니다.
 
 ## 백업(Backup)·복원(Restore)
 

@@ -134,3 +134,19 @@ test('the event hook and the pull no longer share a global switch', () => {
   assert.doesNotMatch(read('../src/store.js'), /hookSuppressed|withoutTaskHook/i);
   assert.doesNotMatch(read('../src/sync-runner.js'), /withoutTaskHook/);
 });
+
+test('a Journal record without the text does not count as a copy of an ended Event/Note', async () => {
+  const source = read('../src/journal.js');
+  const code = source.slice(source.indexOf('export async function recordRollover'), source.indexOf('export function attachJournal')).replace('export ', '');
+  const { taskToJournalRecord, journalDateFor } = await import('../src/journal-record.js');
+  const sent = [];
+  let content = true;
+  const context = vm.createContext({ taskToJournalRecord, journalDateFor, isJournalEnabled: () => true, isSubtaskTextEnabled: () => false,
+    isJournalContentEnabled: () => content, getClient: async () => ({ enqueue: async (record) => { sent.push(record.title); return { queued: true }; } }) });
+  vm.runInContext(code, context);
+  const note = { id: 'n', type: 'note', title: 'long note', status: 'today', todayDate: '2026-12-22', updatedAt: '2026-12-22T01:00:00.000Z' };
+  assert.deepEqual([...await context.recordRollover([note])], ['n']);
+  content = false;
+  assert.deepEqual([...await context.recordRollover([note])], []);
+  assert.deepEqual(sent, ['long note', 'Today task']);
+});
