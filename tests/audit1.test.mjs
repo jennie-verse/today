@@ -150,3 +150,24 @@ test('a Journal record without the text does not count as a copy of an ended Eve
   assert.deepEqual([...await context.recordRollover([note])], []);
   assert.deepEqual(sent, ['long note', 'Today task']);
 });
+
+test('a task is not deleted when its deletion mark cannot be stored (audit2)', async () => {
+  const app = read('../src/app.js');
+  const code = app.slice(app.indexOf('async function deleteTask('), app.indexOf('// Edits a task\'s title'));
+  const run = async ({ full = false, broken = false }) => {
+    const log = [], toasts = [];
+    const context = vm.createContext({
+      confirmDialog: async () => true, toast: (message) => toasts.push(message), refresh: async () => {},
+      recordTaskDeletion: () => { if (full) throw new Error('full'); log.push('mark'); }, clearTaskTombstone: () => log.push('unmark'),
+      store: { deleteTaskById: async () => { if (broken) throw new Error('Task save was cancelled'); log.push('delete'); } },
+    });
+    vm.runInContext(code, context);
+    await context.deleteTask({ id: 'x', title: 'x' });
+    return { log, toast: toasts.at(-1) };
+  };
+  assert.deepEqual(await run({}), { log: ['mark', 'delete'], toast: 'Deleted' });
+  const full = await run({ full: true });
+  assert.deepEqual(full.log, []);
+  assert.match(full.toast, /Free some storage/);
+  assert.deepEqual(await run({ broken: true }), { log: ['mark', 'unmark'], toast: 'Task save was cancelled' });
+});

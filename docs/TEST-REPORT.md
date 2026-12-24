@@ -185,3 +185,9 @@
 - 검증: `npm test` 90/90, `npm run test:syntax` 통과. Chromium(Playwright)으로 감사 재현 스크립트를 다시 돌려 각 항목이 고쳐진 것을 확인했고, 466×678·678×466·669×951·951×669·1440×900에서 가로 넘침과 콘솔 오류가 없었습니다. 이전 빌드에서 만든 할 일·Timeline 기록이 같은 주소에서 새 빌드로 바뀐 뒤 그대로 남는 것도 확인했습니다. 동기화는 GitHub API를 흉내 낸 로컬 대역으로만 시험했습니다.
 - `tests/timeline-offline.cjs`는 통과했습니다. `tests/timeline-browser.cjs`는 `restore did not flag pending legacy history`에서 멈추는데, 수정 전 빌드에서도 똑같이 멈추므로 이번 변경과 무관합니다(`npm test`에는 들어 있지 않음, 고치지 않음).
 - **Pending(실제 iPhone 확인 필요)**: 홈 화면 앱의 새 버전 반영, 단축어에서 `?add=`로 한글·`&`·`+`가 든 글 보내기, 자정을 넘긴 뒤 Event/Note 이동, 실제 저장소와의 두 기기 동기화.
+
+## 2026-12-23 재검증 수정 (`2026.12.23-audit2`)
+
+- 문제: 저장 공간(localStorage)이 가득 차면 삭제 기록을 남기지 못한 채 항목만 지워져, 다음 동기화에서 되살아났습니다.
+- 수정: 삭제 기록을 먼저 저장하고, 저장하지 못하면 항목을 지우지 않고 `Couldn't delete this item. Free some storage and try again.` 안내를 띄웁니다.
+- 검증: `npm test` 91/91(회귀 테스트 1개 추가), `npm run test:syntax` 통과. Chromium에서 저장 공간을 실제로 채워 수정 전 재현과 수정 후 동작을 확인했습니다. 동기화는 GitHub API를 흉내 낸 로컬 대역으로만 시험했습니다.

@@ -10,6 +10,7 @@ import { parseNaturalLanguage } from "./nlp-date.js";
 import * as store from "./store.js";
 import * as journal from "./journal.js";
 import * as syncRunner from "./sync-runner.js";
+import { recordTaskDeletion, clearTaskTombstone } from "./sync.js";
 import { toast, undoToast, confirmDialog, announce, holdFocus } from "./ui.js";
 import { readAddIntake } from "./intake.js";
 import { openSettingsSheet } from "./settings.js";
@@ -228,7 +229,16 @@ async function deleteTask(task) {
     danger: true,
   });
   if (!ok) return;
-  await store.deleteTaskById(task.id);
+  // Without the deletion mark the next sync would bring the task back, so it is
+  // stored first and nothing is deleted when that fails (storage full).
+  try { recordTaskDeletion(task); }
+  catch { toast("Couldn't delete this item. Free some storage and try again."); return; }
+  try { await store.deleteTaskById(task.id); }
+  catch (err) {
+    try { clearTaskTombstone(task.id); } catch { /* the item is still here to delete again */ }
+    toast(err?.message || "Couldn't delete this item.");
+    return;
+  }
   toast("Deleted");
   await refresh();
 }

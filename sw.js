@@ -1,5 +1,5 @@
 // Keep VERSION in step with APP_BUILD in ./src/version.js.
-const VERSION = "2026.12.23-audit1";
+const VERSION = "2026.12.23-audit2";
 const CACHE_NAME = `today-${VERSION}`;
 
 const APP_SHELL = [
